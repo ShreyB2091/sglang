@@ -776,6 +776,10 @@ class Scheduler(
                     model_name=server_args.served_model_name,
                     storage_backend_extra_config=server_args.hicache_storage_backend_extra_config,
                     is_eagle=self.spec_algorithm.is_eagle(),
+                    enable_cache_telemetry=server_args.enable_cache_telemetry,
+                    cache_telemetry_output_dir=server_args.cache_telemetry_output_dir,
+                    reset_cache_telemetry_on_new_file=server_args.reset_cache_telemetry_on_new_file,
+                    write_policy=server_args.hiradix_write_policy,
                 )
                 self.tp_worker.register_hicache_layer_transfer_counter(
                     self.tree_cache.cache_controller.layer_done_counter
@@ -807,6 +811,10 @@ class Scheduler(
                     rank=self.tp_rank,
                     tp_group=self.tp_group,
                     eviction_policy=server_args.radix_eviction_policy,
+                    enable_cache_telemetry=server_args.enable_cache_telemetry,
+                    cache_telemetry_output_dir=server_args.cache_telemetry_output_dir,
+                    reset_cache_telemetry_on_new_file=server_args.reset_cache_telemetry_on_new_file,
+                    write_policy=server_args.hiradix_write_policy,
                 )
             else:
                 self.tree_cache = RadixCache(
@@ -817,6 +825,9 @@ class Scheduler(
                     enable_kv_cache_events=self.enable_kv_cache_events,
                     eviction_policy=server_args.radix_eviction_policy,
                     is_eagle=self.spec_algorithm.is_eagle(),
+                    enable_cache_telemetry=server_args.enable_cache_telemetry,
+                    cache_telemetry_output_dir=server_args.cache_telemetry_output_dir,
+                    reset_cache_telemetry_on_new_file=server_args.reset_cache_telemetry_on_new_file,
                 )
 
         if (

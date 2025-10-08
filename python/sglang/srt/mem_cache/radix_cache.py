@@ -20,9 +20,11 @@ The radix tree data structure for managing the KV cache.
 """
 
 import heapq
+import threading
 import time
 from collections import defaultdict
 from functools import partial
+import logging
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
 import torch
@@ -36,10 +38,12 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, MatchResult
 from sglang.srt.mem_cache.evict_policy import EvictionStrategy, LFUStrategy, LRUStrategy
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.managers.cache_controller import CacheTelemetry
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
+logger = logging.getLogger(__name__)
 
 class RadixKey:
 
@@ -170,6 +174,12 @@ def _convert_to_bigram_key(tokens: List[int]) -> List[Tuple[int, int]]:
 
 
 class RadixCache(BasePrefixCache):
+
+    # only one telemetry thread runs across all instances
+    _telemetry_thread = None
+    _telemetry_stop_event = None
+    _telemetry_interval = 5
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -179,6 +189,9 @@ class RadixCache(BasePrefixCache):
         enable_kv_cache_events: bool = False,
         eviction_policy: str = "lru",
         is_eagle: bool = False,
+        enable_cache_telemetry: bool = False,
+        cache_telemetry_output_dir: Optional[str] = None,
+        reset_cache_telemetry_on_new_file: bool = False,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -187,6 +200,22 @@ class RadixCache(BasePrefixCache):
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue = []
         self.is_eagle = is_eagle
+        self.enable_cache_telemetry = enable_cache_telemetry
+        self.cache_telemetry_output_dir = cache_telemetry_output_dir
+        self.reset_cache_telemetry_on_new_file = reset_cache_telemetry_on_new_file
+        if self.enable_cache_telemetry:
+            self.cache_telemetry = CacheTelemetry(page_size, "radix", cache_telemetry_output_dir, reset_cache_telemetry_on_new_file)
+        
+            # start a telemetry thread if one isn't already running
+            if RadixCache._telemetry_thread is None or not RadixCache._telemetry_thread.is_alive():
+                RadixCache._telemetry_interval = 5
+                RadixCache._telemetry_stop_event = threading.Event()
+                RadixCache._telemetry_thread = threading.Thread(
+                    target=self._telemetry_thread_func,
+                    daemon=True,
+                )
+                RadixCache._telemetry_thread.start()
+                print("[DEBUG] Started new telemetry thread")
 
         if self.token_to_kv_pool_allocator:
             self.device = self.token_to_kv_pool_allocator.device
@@ -218,6 +247,12 @@ class RadixCache(BasePrefixCache):
     ##### Public API #####
 
     def reset(self):
+        """Reset the radix tree."""
+        # reset telemetry counters
+        if self.enable_cache_telemetry and hasattr(self, 'cache_telemetry'):
+            self.cache_telemetry.reset()
+        
+        # Reset the tree
         self.root_node = TreeNode()
         self.root_node.key = RadixKey(token_ids=[], extra_key=None)
         self.root_node.value = []
@@ -227,7 +262,7 @@ class RadixCache(BasePrefixCache):
         self.protected_size_ = 0
         self._record_all_cleared_event()
 
-    def match_prefix(self, key: RadixKey, **kwargs) -> MatchResult:
+    def match_prefix(self, key: RadixKey, rid: Optional[str] = None) -> MatchResult:
         """Find the longest cached prefix of ``key`` in the radix tree.
 
         The logical namespace for prefix matching is determined by both the
@@ -265,6 +300,11 @@ class RadixCache(BasePrefixCache):
                 to expose a precise boundary; this structural refinement improves
                 subsequent match efficiency and does not duplicate data.
         """
+        import inspect
+        should_log_telemetry = inspect.currentframe().f_back.f_code.co_name == "init_next_round_input"
+
+        original_key_len = len(key)
+
         key.token_ids = self.key_convert_fn(key.token_ids)
 
         def empty_match_result():
@@ -289,17 +329,30 @@ class RadixCache(BasePrefixCache):
             return empty_match_result()
 
         value, last_node = self._match_prefix_helper(self.root_node, key)
+
         if value:
             value = torch.cat(value)
+            # logger.info(f"RadixCache: should log telemetry {should_log_telemetry}, enable cache tel: {self.enable_cache_telemetry}")
+            if should_log_telemetry and self.enable_cache_telemetry:
+                # cache hit
+                num_blocks_hit = len(value) / self.page_size
+                # logger.info(f"[DEBUG] RadixCache: Cache hit: {len(value)} for request {rid}. Blocks {num_blocks_hit}")
+                self.cache_telemetry.record_hit(num_blocks_hit, rid)
         else:
             value = torch.empty((0,), dtype=torch.int64, device=self.device)
+
+        if should_log_telemetry and self.enable_cache_telemetry and original_key_len - len(value) > 0:
+            # cache miss
+            num_blocks_missed = (original_key_len - len(value)) / self.page_size
+            self.cache_telemetry.record_miss(num_blocks_missed, rid)
+
         return MatchResult(
             device_indices=value,
             last_device_node=last_node,
             last_host_node=last_node,
         )
 
-    def insert(self, key: RadixKey, value=None, chunked=False):
+    def insert(self, key: RadixKey, value=None, chunked=False, rid: str = None):
         if self.disable:
             return 0
 
@@ -312,7 +365,7 @@ class RadixCache(BasePrefixCache):
             # Make sure the value len equal to the EAGLE bigram key len
             value = value[: len(key)]
 
-        return self._insert_helper(self.root_node, key, value)
+        return self._insert_helper(self.root_node, key, value, rid)
 
     def cache_finished_req(self, req: Req):
         """Cache request when it finishes."""
@@ -358,7 +411,7 @@ class RadixCache(BasePrefixCache):
         # Radix Cache takes one ref in memory pool
         new_prefix_len = self.insert(
             RadixKey(token_ids[:page_aligned_token_len], req.extra_key),
-            page_aligned_kv_indices,
+            page_aligned_kv_indices, req.rid
         )
         self.token_to_kv_pool_allocator.free(kv_indices[old_prefix_len:new_prefix_len])
 
@@ -471,6 +524,12 @@ class RadixCache(BasePrefixCache):
 
             self.token_to_kv_pool_allocator.free(x.value)
             num_evicted += len(x.value)
+            
+            if self.enable_cache_telemetry:
+                # cache eviction
+                num_blocks_evicted = len(x.value) / self.page_size
+                self.cache_telemetry.record_eviction(num_blocks_evicted)
+            
             self._delete_leaf(x)
 
             if len(x.parent.children) == 0:
@@ -571,7 +630,7 @@ class RadixCache(BasePrefixCache):
 
         return new_node
 
-    def _insert_helper(self, node: TreeNode, key: RadixKey, value):
+    def _insert_helper(self, node: TreeNode, key: RadixKey, value, rid: str):
         node.last_access_time = time.monotonic()
         if len(key) == 0:
             return 0
@@ -583,6 +642,7 @@ class RadixCache(BasePrefixCache):
             node = node.children[child_key]
             node.last_access_time = time.monotonic()
             prefix_len = self.key_match_fn(node.key, key)
+            
             total_prefix_length += prefix_len
             key = key[prefix_len:]
             value = value[prefix_len:]
@@ -653,6 +713,16 @@ class RadixCache(BasePrefixCache):
                 stack.extend(cur_node.children.values())
 
         return ret_list
+
+    def _telemetry_thread_func(self):
+        while not RadixCache._telemetry_stop_event.is_set():
+            try:
+                self.cache_telemetry.record_stats()
+            except Exception as e:
+                print(f"Error in telemetry recording: {e}")
+            
+            # Sleep for the specified interval
+            time.sleep(RadixCache._telemetry_interval)
 
     def _record_store_event(self, node: TreeNode):
         # One BlockStored per ``page_size`` chunk.

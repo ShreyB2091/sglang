@@ -7,7 +7,7 @@ from typing import List, Optional
 
 import torch
 
-from sglang.srt.managers.cache_controller import HiCacheController, PrefetchOperation
+from sglang.srt.managers.cache_controller import HiCacheController, PrefetchOperation, CacheTelemetry
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import MatchResult
 from sglang.srt.mem_cache.memory_pool import (
@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 
 
 class HiRadixCache(RadixCache):
-
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -45,6 +44,10 @@ class HiRadixCache(RadixCache):
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[str] = None,
         is_eagle: bool = False,
+        enable_cache_telemetry: bool = False,
+        cache_telemetry_output_dir: Optional[str] = None,
+        reset_cache_telemetry_on_new_file: bool = False,
+        write_policy: str = "write_through_selective",
     ):
 
         if hicache_io_backend == "direct":
@@ -94,6 +97,9 @@ class HiRadixCache(RadixCache):
         self.is_prefetch_timeout = self._prefetch_timeout_check_linear_func
         self.prefetch_stop_policy = hicache_storage_prefetch_policy
 
+        self.enable_cache_telemetry = enable_cache_telemetry
+        self.cache_telemetry_output_dir = cache_telemetry_output_dir
+        self.reset_cache_telemetry_on_new_file = reset_cache_telemetry_on_new_file
         self.load_cache_event = threading.Event()
         self.cache_controller = HiCacheController(
             token_to_kv_pool_allocator,
@@ -137,7 +143,10 @@ class HiRadixCache(RadixCache):
             disable=False,
             eviction_policy=eviction_policy,
             is_eagle=is_eagle,
+            enable_cache_telemetry=self.enable_cache_telemetry,
         )
+        if self.enable_cache_telemetry:
+            self.cache_telemetry = CacheTelemetry(page_size, "hiradix", cache_telemetry_output_dir, reset_cache_telemetry_on_new_file)
 
     def _parse_storage_backend_extra_config(
         self, storage_backend_extra_config: Optional[str]
@@ -187,6 +196,10 @@ class HiRadixCache(RadixCache):
         )
 
     def reset(self):
+        # reset telemetry counters
+        if self.enable_cache_telemetry and hasattr(self, 'cache_telemetry'):
+            self.cache_telemetry.reset()
+
         TreeNode.counter = 0
         self.cache_controller.reset()
         self.token_to_kv_pool_host.clear()
@@ -242,6 +255,9 @@ class HiRadixCache(RadixCache):
         else:
             return 0
 
+        if self.enable_cache_telemetry:
+            # cache write to host
+            self.cache_telemetry.record_host_write(len(host_indices) / self.page_size)
         return len(host_indices)
 
     def write_backup_storage(self, node: TreeNode):
@@ -335,16 +351,21 @@ class HiRadixCache(RadixCache):
 
             if x.lock_ref > 0:
                 continue
-
             if not x.backuped:
                 if self.cache_controller.write_policy == "write_back":
-                    # write to host if the node is not backuped
-                    num_evicted += self.write_backup(x, write_back=True)
+                    to_evict += self.write_backup(x, write_back=True)
                     write_back_nodes.append(x)
                 else:
-                    num_evicted += self._evict_regular(x)
+                    to_evict += self._evict_regular(x)
             else:
-                num_evicted += self._evict_backuped(x)
+                to_evict += self._evict_backuped(x)
+
+            num_evicted += to_evict
+
+            if self.enable_cache_telemetry:
+                # cache eviction
+                num_blocks_evicted = to_evict / self.page_size
+                self.cache_telemetry.record_eviction(num_blocks_evicted)
 
             for child in x.parent.children.values():
                 if child in write_back_nodes:
@@ -357,10 +378,15 @@ class HiRadixCache(RadixCache):
                 heapq.heappush(eviction_heap, (new_priority, x.parent))
 
         if self.cache_controller.write_policy == "write_back":
+            if self.enable_cache_telemetry:
+                block_start_time = time.time()
             self.writing_check(write_back=True)
             for node in write_back_nodes:
                 assert node.backuped
                 self._evict_backuped(node)
+            if self.enable_cache_telemetry:
+                block_end_time = time.time()
+                self.cache_telemetry.increment_write_back_time(block_end_time - block_start_time)
 
     def _evict_backuped(self, node: TreeNode):
         # evict a node already written to host
@@ -457,6 +483,13 @@ class HiRadixCache(RadixCache):
         self.evictable_size_ += len(device_indices)
         self.inc_lock_ref(last_hit_node)
 
+        print(f"[DEBUG] HiRadixCache: load back {len(device_indices) / self.page_size} blocks")
+
+        if self.enable_cache_telemetry:
+            # cache hit (on host)
+            print(f"[DEBUG] HiRadixCache: record hit {len(device_indices) / self.page_size}")
+            self.cache_telemetry.record_host_hit(len(device_indices) / self.page_size)
+
         return device_indices
 
     def init_load_back(
@@ -466,6 +499,10 @@ class HiRadixCache(RadixCache):
         mem_quota: Optional[int] = None,
     ):
         _ = host_hit_length  # unused, but kept for compatibility
+        print(f"[DEBUG] HiRadixCache: init load back {len(prefix_indices) / self.page_size} blocks")
+        assert (
+            len(prefix_indices) == 0 or prefix_indices.is_cuda
+        ), "indices of device kV caches should be on GPU"
         if last_node.evicted:
             loading_values = self.load_back(last_node, mem_quota)
             if loading_values is not None:
@@ -658,7 +695,9 @@ class HiRadixCache(RadixCache):
 
         return True
 
-    def match_prefix(self, key: RadixKey, **kwargs):
+    def match_prefix(self, key: RadixKey, rid: Optional[str] = None, include_evicted=False, **kwargs):
+        import inspect
+        should_log_telemetry = inspect.currentframe().f_back.f_code.co_name == "init_next_round_input"
         empty_value = torch.empty((0,), dtype=torch.int64, device=self.device)
         key.token_ids = self.key_convert_fn(key.token_ids)
         if self.disable or len(key) == 0:
@@ -674,13 +713,24 @@ class HiRadixCache(RadixCache):
             key = key[:page_aligned_len]
 
         value, last_node = self._match_prefix_helper(self.root_node, key)
+
         if value:
             value = torch.cat(value)
+            if should_log_telemetry and self.enable_cache_telemetry:
+                # cache hit
+                num_blocks_hit = len(value) / self.page_size
+                self.cache_telemetry.record_hit(num_blocks_hit, rid)
         else:
             value = empty_value
-
+        
+        if should_log_telemetry and self.enable_cache_telemetry and len(key) - len(value) > 0:
+            # cache miss
+            num_blocks_missed = (len(key) - len(value)) / self.page_size
+            self.cache_telemetry.record_miss(num_blocks_missed, rid)
+        
         host_hit_length = 0
         last_host_node = last_node
+
         while last_node.evicted:
             host_hit_length += len(last_node.host_value)
             last_node = last_node.parent
@@ -821,8 +871,8 @@ class HiRadixCache(RadixCache):
         child.key = child.key[split_len:]
         new_node.parent.children[self.get_child_key_fn(key)] = new_node
         return new_node
-
-    def insert(self, key: RadixKey, value=None, chunked=False):
+        
+    def insert(self, key: RadixKey, value=None, chunked=False, rid: str = None):
         key.token_ids = self.key_convert_fn(key.token_ids)
 
         if len(key) == 0:
@@ -840,7 +890,7 @@ class HiRadixCache(RadixCache):
             node = node.children[child_key]
             node.last_access_time = time.monotonic()
             prefix_len = self.key_match_fn(node.key, key)
-
+        
             if prefix_len == len(node.key):
                 if node.evicted:
                     # change the reference if the node is evicted

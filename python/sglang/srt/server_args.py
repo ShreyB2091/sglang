@@ -264,6 +264,9 @@ class ServerArgs:
     completion_template: Optional[str] = None
     file_storage_path: str = "sglang_storage"
     enable_cache_report: bool = False
+    enable_cache_telemetry: bool = False
+    cache_telemetry_output_dir: str = "."
+    reset_cache_telemetry_on_new_file: bool = False
     reasoning_parser: Optional[str] = None
     tool_call_parser: Optional[str] = None
     tool_server: Optional[str] = None
@@ -419,6 +422,7 @@ class ServerArgs:
     enable_weights_cpu_backup: bool = False
     allow_auto_truncate: bool = False
     enable_custom_logit_processor: bool = False
+    hiradix_write_policy: str = "write_through_selective"
     flashinfer_mla_disable_ragged: bool = False
     disable_shared_experts_fusion: bool = False
     disable_chunked_prefix_cache: bool = False
@@ -1512,6 +1516,20 @@ class ServerArgs:
             action="store_true",
             help="If set, the LM head outputs (logits) are in FP32.",
         )
+        parser.add_argument(
+            "--hiradix-write-policy",
+            type=str,
+            default=ServerArgs.hiradix_write_policy,
+            help="The write policy for HiRadixCache.",
+        )
+        parser.add_argument(
+            "--revision",
+            type=str,
+            default=None,
+            help="The specific model version to use. It can be a branch "
+            "name, a tag name, or a commit id. If unspecified, will use "
+            "the default version.",
+        )
 
         # Memory and scheduling
         parser.add_argument(
@@ -1886,6 +1904,23 @@ class ServerArgs:
             "--enable-cache-report",
             action="store_true",
             help="Return number of cached tokens in usage.prompt_tokens_details for each openai request.",
+        )
+        parser.add_argument(
+            "--enable-cache-telemetry",
+            action="store_true",
+            default=ServerArgs.enable_cache_telemetry,
+            help="Enable cache telemetry.",
+        )
+        parser.add_argument(
+            "--cache-telemetry-output-dir",
+            type=str,
+            default=ServerArgs.cache_telemetry_output_dir,
+            help="The output directory for cache telemetry.",
+        )
+        parser.add_argument(
+            "--reset-cache-telemetry-on-new-file",
+            action="store_true",
+            help="Reset cache telemetry counters when the output file is rotated.",
         )
         parser.add_argument(
             "--reasoning-parser",
