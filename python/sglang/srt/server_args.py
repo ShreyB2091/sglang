@@ -1522,14 +1522,6 @@ class ServerArgs:
             default=ServerArgs.hiradix_write_policy,
             help="The write policy for HiRadixCache.",
         )
-        parser.add_argument(
-            "--revision",
-            type=str,
-            default=None,
-            help="The specific model version to use. It can be a branch "
-            "name, a tag name, or a commit id. If unspecified, will use "
-            "the default version.",
-        )
 
         # Memory and scheduling
         parser.add_argument(
