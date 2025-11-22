@@ -648,6 +648,14 @@ class Req:
         self.time_stats: TimeStats = TimeStats(disagg_mode=disagg_mode)
         self.has_log_time_stats: bool = False
         self.last_tic = time.monotonic()
+        
+        # For NVTX profiling
+        self.nvtx_range_id: Optional[int] = None  # Active NVTX range ID for request lifecycle
+        self.retracted_rid: Optional[int] = None
+        self.queued_rid: Optional[int] = None
+        # self.embed_rid: Optional[int] = None
+        self.scheduled_rid: Optional[int] = None
+        self.preempted_rid: Optional[int] = None
 
         # For disaggregation
         self.bootstrap_host: str = bootstrap_host

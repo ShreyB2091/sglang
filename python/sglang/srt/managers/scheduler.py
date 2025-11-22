@@ -193,6 +193,8 @@ from sglang.srt.utils.hf_transformers_utils import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.utils import TypeBasedDispatcher, get_exception_traceback
 
+import nvtx
+
 logger = logging.getLogger(__name__)
 
 # Test retract decode for debugging purposes
@@ -435,6 +437,7 @@ class Scheduler(
         self.split_prefill_batch: Optional[ScheduleBatch] = None
         # The last forward batch
         self.last_batch: Optional[ScheduleBatch] = None
+        self.batch_count = 0
         self.forward_ct = 0
         self.forward_ct_decode = 0
         self.num_generated_tokens = 0
@@ -1216,6 +1219,9 @@ class Scheduler(
         self,
         recv_req: TokenizedGenerateReqInput,
     ):
+        # NVTX: Track when request is received by scheduler
+        range_id = nvtx.start_range(message=f"DSCHED: REQ_LIFECYCLE: {recv_req.rid}", color="blue")
+        
         # Create a new request
         if (
             recv_req.session_params is None
@@ -1259,6 +1265,7 @@ class Scheduler(
                 http_worker_ipc=recv_req.http_worker_ipc,
             )
             req.tokenizer = self.tokenizer
+            req.nvtx_range_id = range_id  # Store range ID for later tracking
 
             if self.disaggregation_mode != DisaggregationMode.NULL:
                 # Invalid request for disaggregated mode
@@ -1286,6 +1293,7 @@ class Scheduler(
             # Create a new request from a previous session
             session = self.sessions[recv_req.session_params.id]
             req = session.create_req(recv_req, self.tokenizer)
+            req.nvtx_range_id = range_id  # Store range ID for session-based requests
             if isinstance(req.finished_reason, FINISH_ABORT):
                 self.init_req_max_new_tokens(req)
                 self._add_request_to_queue(req)
@@ -1421,6 +1429,42 @@ class Scheduler(
                 )
 
     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
+        # NVTX: Handle state transitions when request enters queue
+        
+        if is_retracted:
+            # Request is being retracted (preempted or OOM retracted)
+            # End execution range if it was executing
+            if req.scheduled_rid is not None:
+                nvtx.end_range(req.scheduled_rid)
+                req.scheduled_rid = None
+
+            if req.preempted_rid is not None:
+                nvtx.end_range(req.preempted_rid)
+                req.preempted_rid = None
+            
+            # Start retraction range
+            req.retracted_rid = nvtx.start_range(
+                message=f"DSCHED: REQ_RETRACTED: {req.rid}", 
+                color="orange"
+            )
+        else:
+            
+            if req.preempted_rid is not None:
+                nvtx.end_range(req.preempted_rid)
+                req.preempted_rid = None
+            
+            # End retraction range if request was retracted
+            if req.retracted_rid is not None:
+                nvtx.end_range(req.retracted_rid)
+                req.retracted_rid = None
+            
+            # Start queue range (or continue if already queued)
+            if req.queued_rid is None:
+                req.queued_rid = nvtx.start_range(
+                    message=f"DSCHED: REQ_QUEUED: {req.rid}", 
+                    color="yellow"
+                )
+        
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if not self._set_or_validate_priority(req):
                 return
@@ -1514,6 +1558,9 @@ class Scheduler(
         self,
         recv_req: TokenizedEmbeddingReqInput,
     ):
+        # NVTX: Track when embedding request is received by scheduler
+        # range_id = nvtx.start_range(message=f"DSCHED: REQ_LIFECYCLE_EMBED: {recv_req.rid}", color="blue")
+        
         req = Req(
             recv_req.rid,
             recv_req.input_text,
@@ -1525,6 +1572,7 @@ class Scheduler(
             http_worker_ipc=recv_req.http_worker_ipc,
         )
         req.tokenizer = self.tokenizer
+        # req.nvtx_range_id = range_id  # Store range ID for later tracking
 
         # Handle multimodal inputs
         if recv_req.image_inputs is not None:
@@ -1740,6 +1788,8 @@ class Scheduler(
             self.tree_cache.check_hicache_events()
 
         # Get priority queue
+        # NVTX: Mark scheduling policy decision
+        nvtx.mark(message=f"DSCHED: POLICY_CALC_PRIORITY: queue_size={len(self.waiting_queue)}:policy={self.schedule_policy}", color="cyan")
         self.policy.calc_priority(self.waiting_queue)
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
@@ -1831,8 +1881,21 @@ class Scheduler(
         self.waiting_queue = [
             x for x in self.waiting_queue if x not in set(can_run_list)
         ]
+        
+        # NVTX: Track preempted requests - end execution, start preemption
         if adder.preempt_list:
             for req in adder.preempt_list:
+                # End execution range if request was executing
+                if req.scheduled_rid is not None:
+                    nvtx.end_range(req.scheduled_rid)
+                    req.scheduled_rid = None
+                
+                # Start preemption range (track multiple preemptions)
+                req.preempted_rid = nvtx.start_range(
+                    message=f"DSCHED: REQ_PREEMPTED: {req.rid}:priority={req.priority}", 
+                    color="red"
+                )
+                
                 self._add_request_to_queue(req)
 
         if adder.new_chunked_req is not None:
@@ -1846,7 +1909,24 @@ class Scheduler(
         if self.current_scheduler_metrics_enabled():
             self.log_prefill_stats(adder, can_run_list, running_bs, 0)
 
+        # NVTX: Mark requests being scheduled for execution
+        # End queue range, start execution range
         for req in can_run_list:
+            # End queue range
+            if req.queued_rid is not None:
+                nvtx.end_range(req.queued_rid)
+                req.queued_rid = None
+            
+            # End retraction range if request was retracted
+            if req.retracted_rid is not None:
+                nvtx.end_range(req.retracted_rid)
+                req.retracted_rid = None
+            
+            # Start execution range
+            req.scheduled_rid = nvtx.start_range(
+                message=f"DSCHED: REQ_SCHEDULED: {req.rid}:priority={req.priority}", 
+                color="green"
+            )
             if req.time_stats.forward_entry_time == 0:
                 # Avoid update chunked request many times
                 req.time_stats.forward_entry_time = time.perf_counter()
@@ -1951,6 +2031,50 @@ class Scheduler(
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
         self.forward_ct += 1
+        self.batch_count += 1
+
+        # NVTX: Log batch execution information
+        batch_range_id = None
+        if batch is not None and not batch.is_empty():
+            # Collect request IDs
+            req_ids = [req.rid for req in batch.reqs]
+            req_ids_str = ",".join(req_ids)
+                        
+            # Determine batch metrics
+            batch_size = batch.batch_size()
+            forward_mode_name = batch.forward_mode.name if batch.forward_mode else "None"
+            
+            # Calculate token information
+            if batch.forward_mode and batch.forward_mode.is_extend():
+                num_tokens = batch.extend_num_tokens if batch.extend_num_tokens is not None else 0
+                token_info = f"prefill_tokens={num_tokens}"
+            elif batch.forward_mode and batch.forward_mode.is_decode():
+                num_tokens = batch_size  # For decode, batch_size is number of tokens
+                token_info = f"decode_tokens={num_tokens}"
+            else:
+                token_info = f"tokens={batch.seq_lens_sum if batch.seq_lens_sum is not None else 0}"
+            
+            # Build batch info message
+            batch_info = (
+                f"DSCHED: BATCH_EXEC:batch_id={self.batch_count}:"
+                f"forward_ct={self.forward_ct}:"
+                f"mode={forward_mode_name}:"
+                f"size={batch_size}:"
+                f"{token_info}:"
+                f"reqs=[{req_ids_str}]:"
+            )
+            
+            # Add additional info for prefill batches
+            if batch.forward_mode and batch.forward_mode.is_extend():
+                if batch.extend_lens:
+                    extend_lens_str = ",".join(map(str, batch.extend_lens))
+                    batch_info += f":extend_lens=[{extend_lens_str}]"
+            
+            # Log with NVTX range for batch execution
+            batch_range_id = nvtx.start_range(message=batch_info, color="cyan")
+            
+            # Also log as mark for quick reference
+            nvtx.mark(message=f"DSCHED: BATCH_START:batch_id={self.batch_count}:size={batch_size}:mode={forward_mode_name}", color="cyan")
 
         # Whether to run the profiler
         self._profile_batch_predicate(batch)
@@ -2051,11 +2175,23 @@ class Scheduler(
             batch_result.extend_logprob_start_len_per_req = (
                 extend_logprob_start_len_per_req
             )
+            
+            # NVTX: End batch execution range
+            if batch_range_id is not None:
+                nvtx.end_range(batch_range_id)
+                nvtx.mark(message=f"DSCHED: BATCH_END:batch_id={self.batch_count}:size={batch.batch_size()}", color="cyan")
+            
             return batch_result
         else:  # embedding or reward model
             model_worker_batch = batch.get_model_worker_batch()
             embeddings = self.tp_worker.forward_batch_embedding(model_worker_batch)
             ret = EmbeddingBatchResult(embeddings=embeddings)
+            
+            # NVTX: End batch execution range for embedding
+            if batch_range_id is not None:
+                nvtx.end_range(batch_range_id)
+                nvtx.mark(message=f"DSCHED: BATCH_END:batch_id={self.batch_count}:type=embedding:size={batch.batch_size()}", color="cyan")
+        
         return ret
 
     def launch_batch_sample_if_needed(
@@ -2518,6 +2654,26 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
+
+            # NVTX: Mark request abort and end lifecycle range
+            nvtx.mark(message=f"DSCHED: REQ_ABORTED: {req.rid}", color="red")
+            # NVTX: End all active ranges and lifecycle range
+            if req.scheduled_rid is not None:
+                nvtx.end_range(req.scheduled_rid)
+                req.scheduled_rid = None
+            if req.preempted_rid is not None:
+                nvtx.end_range(req.preempted_rid)
+                req.preempted_rid = None
+            if req.queued_rid is not None:
+                nvtx.end_range(req.queued_rid)
+                req.queued_rid = None
+            if req.retracted_rid is not None:
+                nvtx.end_range(req.retracted_rid)
+                req.retracted_rid = None
+            if req.nvtx_range_id is not None:
+                nvtx.end_range(req.nvtx_range_id)
+                req.nvtx_range_id = None
+            
             if self.enable_hicache_storage:
                 # to release prefetch events associated with the request
                 self.tree_cache.release_aborted_request(req.rid)

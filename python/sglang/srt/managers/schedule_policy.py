@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
 
+import nvtx
 import torch
 
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
@@ -656,6 +657,9 @@ class PrefillAdder:
         Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
         Returns True if preemption was committed, and the new request can be scheduled.
         """
+        # NVTX: Mark preemption policy decision
+        nvtx.mark(message=f"DSCHED: POLICY_PREEMPT_DECISION:incoming_req={req.rid}:priority={req.priority}:running_batch_size={len(self.running_batch.reqs)}", color="magenta")
+        
         # Iterate running requests to find preemptible requests
         if server_args.schedule_low_priority_values_first:
             sorted_running_reqs = sorted(
@@ -688,8 +692,12 @@ class PrefillAdder:
 
         # Check max token count limit can be met
         if len(preemptible_reqs) == 0 or min_tokens_to_remove > 0:
+            nvtx.mark(message=f"DSCHED: POLICY_PREEMPT_DECISION:NO_PREEMPTION:req={req.rid}:candidates={len(preemptible_reqs)}", color="gray")
             return False
 
+        # NVTX: Mark successful preemption decision
+        nvtx.mark(message=f"DSCHED: POLICY_PREEMPT_DECISION:PREEMPTING:{len(preemptible_reqs)}_reqs:for_req={req.rid}", color="orange")
+        
         # Preempt running requests. Release allocated resources for immediate usage.
         preemptible_reqs = set(preemptible_reqs)
         keep_indices = []

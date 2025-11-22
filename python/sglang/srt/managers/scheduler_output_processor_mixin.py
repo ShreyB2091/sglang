@@ -4,6 +4,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
+import nvtx
 import torch
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
@@ -800,6 +801,29 @@ class SchedulerOutputProcessorMixin:
                 req.finished_output = True
                 if req.finished_len is None:
                     req.finished_len = len(req.output_ids)
+                
+                # NVTX: End all active ranges and lifecycle range
+                # End execution range
+                if req.scheduled_rid is not None:
+                    nvtx.end_range(req.scheduled_rid)
+                    req.scheduled_rid = None
+                
+                # End any remaining ranges (shouldn't happen, but be safe)
+                if req.queued_rid is not None:
+                    nvtx.end_range(req.queued_rid)
+                    req.queued_rid = None
+                if req.retracted_rid is not None:
+                    nvtx.end_range(req.retracted_rid)
+                    req.retracted_rid = None
+                if req.preempted_rid is not None:
+                    nvtx.end_range(req.preempted_rid)
+                
+                # Mark completion and end lifecycle range
+                nvtx.mark(message=f"DSCHED: REQ_FINISHED: {req.rid}:reason={type(req.finished_reason).__name__}", color="purple")
+                if req.nvtx_range_id is not None:
+                    nvtx.end_range(req.nvtx_range_id)
+                    req.nvtx_range_id = None
+                
                 should_output = True
             else:
                 if req.stream:
