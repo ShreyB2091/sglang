@@ -1983,6 +1983,23 @@ class Scheduler(
             batch.batch_is_full = False
             return batch
 
+        # NVTX: Ensure decode requests have scheduled range active
+        for req in batch.reqs:
+            if req.scheduled_rid is None:
+                # End queue/retraction ranges if still active
+                if req.queued_rid is not None:
+                    nvtx.end_range(req.queued_rid)
+                    req.queued_rid = None
+                if req.retracted_rid is not None:
+                    nvtx.end_range(req.retracted_rid)
+                    req.retracted_rid = None
+
+                # Start execution range for decode requests that don't have one
+                req.scheduled_rid = nvtx.start_range(
+                    message=f"DSCHED: REQ_SCHEDULED_DECODE: {req.rid}:priority={req.priority}",
+                    color="green"
+                )
+
         # Check if decode out of memory
         if not batch.check_decode_mem(self.decode_mem_cache_buf_multiplier) or (
             TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
